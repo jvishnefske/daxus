@@ -106,3 +106,7 @@ venv.bak/
 #IDE
 .idea/
 *.swp
+
+# Fuzzing (see fuzz/README.md)
+fuzz/work/
+fuzz/artifacts/

@@ -48,9 +48,10 @@ Daxus is an unofficial Python library for single-shot data acquisition from DXS-
          |
          v
 +------------------+
-|  Helper funcs    |  Binary parsing utilities
-|  i16, u16, u32,  |
-|  f64, chars      |
+| daxus.protocol   |  Pure packet decoders (no socket I/O):
+|  i16, u16, u32,  |  field readers and decode_* per response;
+|  f64, chars,     |  malformed data raises ProtocolError
+|  decode_*        |  (fuzzed, see fuzz/README.md)
 +------------------+
 ```
 
@@ -75,7 +76,7 @@ Daxus is an unofficial Python library for single-shot data acquisition from DXS-
 | FR-8 | `Daxus.set_mode()` |
 | FR-9 | `Daxus.get_measurements()` |
 | FR-10 | `_DaxusChannel.scaled_value()` |
-| FR-11 | `i16()`, `u16()` |
-| FR-12 | `u32()` |
-| FR-13 | `f64()` |
-| FR-14 | `chars()` |
+| FR-11 | `protocol.i16()`, `protocol.u16()` |
+| FR-12 | `protocol.u32()` |
+| FR-13 | `protocol.f64()` |
+| FR-14 | `protocol.chars()` |

@@ -8,30 +8,33 @@ import socket
 import struct
 import logging
 
+from .protocol import (
+    CHANNEL_INFO_SIZE,
+    CHANNEL_SPAN_SIZE,
+    CHANNEL_TEXT_SIZE,
+    CONFIG_SIZE,
+    HEARTBEAT_SIZE,
+    MAX_CHANNELS,
+    MEASUREMENT_HEADER_SIZE,
+    ProtocolError,
+    chars,
+    decode_channel_info,
+    decode_channel_span,
+    decode_channel_text,
+    decode_config,
+    decode_measurement_header,
+    decode_measurements,
+    f64,
+    i16,
+    u16,
+    u32,
+)
 
-def i16(data: bytes, pos=0)-> int:
-    """unpack signed 16 bit from position in byte array"""
-    return struct.unpack('!h', data[pos:pos + 2])[0]
-
-
-def u16(data: bytes, pos=0)-> int:
-    """unsigned 16 bit int"""
-    return struct.unpack('!h', data[pos:pos + 2])[0]
-
-
-def u32(data: bytes, pos=0)-> int:
-    """unsigned 32 bit int"""
-    return struct.unpack('!L', data[pos:pos + 4])[0]
-
-
-def f64(data: bytes, pos=0)-> float:
-    """unsigned double float"""
-    return struct.unpack('!d', data[pos: pos + 8])[0]
-
-
-def chars(data: bytes, pos, length)-> str:
-    """null padded string"""
-    return data[pos:pos + length].strip(b'\0').decode('utf-8')
+# The field decoders moved to daxus.protocol; keep importing them from here
+# working for existing callers.
+__all__ = [
+    'Daxus', 'ProtocolError', 'chars', 'f64', 'i16', 'u16', 'u32',
+]
 
 
 class _DaxusChannel:
@@ -41,19 +44,15 @@ class _DaxusChannel:
         self.channel_num = channel_num
         # send query packet
         self.connection.send(0x80000100, [4, channel_num])
-        data = self.connection.get(32)
-        self.channel_id = u32(data, 8)
-        self.slot_num = u32(data, 16)
+        self.channel_id, self.slot_num = decode_channel_info(
+            self.connection.get(CHANNEL_INFO_SIZE))
         # query chanel
         self.connection.send(0x80000104, [4, channel_num])
-        data = self.connection.get(28)
-        self.span_top = f64(data, 8)
-        self.span_bottom = f64(data, 16)
-        self.attenuation_code = u32(data, 24)
+        self.span_top, self.span_bottom, self.attenuation_code = \
+            decode_channel_span(self.connection.get(CHANNEL_SPAN_SIZE))
         self.connection.send(0x8000010c, [4, channel_num])
-        data = self.connection.get(284)
-        self.units = chars(data, 28, 20)
-        self.label = chars(data, 156, 40)
+        self.units, self.label = decode_channel_text(
+            self.connection.get(CHANNEL_TEXT_SIZE))
 
     def __repr__(self):
         return json.dumps({
@@ -80,25 +79,34 @@ class _DaxusChannel:
 
 
 class Daxus:
-    def __init__(self, ip: str, port=2864):
-        """
+    def __init__(self, ip: str = '', port=2864, connection=None):
+        """Connect to a DXS-100 and read its configuration.
 
-        :param ip:
-        :param port:
-        """
-        """
+        :param ip: device address (ignored when ``connection`` is given)
+        :param port: device TCP port
+        :param connection: an already-connected socket-like object
+            (``recv``/``send``/``settimeout``/``close``); for tests or
+            for callers that manage the socket themselves
         """
         self.logger = logging.getLogger(__name__)
-        self.connection = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.timeout = 1
-        self.connection.settimeout(self.timeout)
-        self.connection.connect((ip, port))
+        if connection is None:
+            connection = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            connection.settimeout(self.timeout)
+            connection.connect((ip, port))
+        else:
+            connection.settimeout(self.timeout)
+        self.connection = connection
 
         self.flush()
         self.heartbeat()
         self.set_mode('realtime')
         self.flush()
         self.name, self.channel_max, _ = self.get_config()
+        if self.channel_max > MAX_CHANNELS:
+            # Each channel costs three round trips; refuse a corrupt count
+            # rather than issue billions of queries.
+            raise ProtocolError(f'config reports {self.channel_max} channels')
         self.channels = []
         self.flush()
         for c in range(1, self.channel_max + 1):
@@ -107,14 +115,21 @@ class Daxus:
             print(_)
 
     def get(self, size=448):
-        # time.sleep(.09)
-        data = b''
-        while len(data) < size:
-            data += self.connection.recv(size)
-        # if len(data) > 0:
-        #     self.logger.debug(f"received {len(data)} # {data}.")
+        """Read exactly ``size`` bytes.
 
-        return data
+        Raises ConnectionError if the device closes the connection first
+        (``recv`` returning no data) instead of looping forever.
+        """
+        data = bytearray()
+        while len(data) < size:
+            # Ask only for what is still missing so the next response's
+            # bytes are never consumed as part of this one.
+            chunk = self.connection.recv(size - len(data))
+            if not chunk:
+                raise ConnectionError(
+                    f'connection closed after {len(data)} of {size} bytes')
+            data += chunk
+        return bytes(data)
 
     def flush(self):
         self.connection.settimeout(0)
@@ -129,44 +144,37 @@ class Daxus:
 
     def set_mode(self, mode: str):
         """0 for real time, 1 for scope"""
-        mode = {'realtime': 0, 'scope': 1}[mode]
-        if mode != 0:
+        mode_code = {'realtime': 0, 'scope': 1}[mode]
+        if mode_code != 0:
             raise NotImplementedError
-        self.send(0x9, [0x4, mode])
+        self.send(0x9, [0x4, mode_code])
         # no response
 
     def get_measurements(self):
         # request acquisition.
         self.send(0x80000014)
-        data = self.get(10)
-        payload_len = u32(data, 4) - 2
-        num_chan = min(u16(data, 2), len(self.channels))
+        reported, payload_len = decode_measurement_header(
+            self.get(MEASUREMENT_HEADER_SIZE))
+        num_chan = min(reported, len(self.channels))
         data = self.get(payload_len)
-        measurements = {}
         self.logger.debug(f'sample received channels:{num_chan}'
                           f' payload{payload_len} len{len(data)}')
-
-        for chan in range(num_chan):
-            pos = chan * 2
-            raw_value = i16(data, pos)
-            measurements[self.channels[chan].label] =\
-                self.channels[chan].scaled_value(raw_value)
-        return measurements
+        raw_values = decode_measurements(data, num_chan)
+        return {
+            channel.label: channel.scaled_value(raw)
+            for channel, raw in zip(self.channels, raw_values)
+        }
 
     def get_config(self):
         self.send(0x80000001)  # request system status, including name
-        data = self.get(448)
-        assert len(data) == 448
-        name = data[24:24 + 32].strip(b'\0').decode('utf-8')
-        wave = u32(data, 12)
-        channels = u32(data, 16)
+        name, wave, channels = decode_config(self.get(CONFIG_SIZE))
         self.logger.debug(f'config {name} {wave} {channels}')
         return name, wave, channels
 
     def heartbeat(self):
         """Send a 4 byte heartbeat packet to determine link state."""
         self.send(0x80000010)
-        self.get(12)
+        self.get(HEARTBEAT_SIZE)
 
     def send(self, type_, arguments=(0,)):
         """send packet type, and arguments as 32 bit unsigned numbers."""
