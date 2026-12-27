@@ -16,3 +16,7 @@ dynamic = ["version", "description"]
 
 [project.urls]
 Home = "https://pypy.org/project/daxus"
+
+[tool.coverage.run]
+# Paths in coverage.xml relative to the repo root, so SonarCloud can match them.
+relative_files = true
